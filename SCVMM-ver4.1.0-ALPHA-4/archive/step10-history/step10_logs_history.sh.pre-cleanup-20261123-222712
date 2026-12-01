@@ -1,0 +1,103 @@
+
+#!/usr/bin/env bash
+
+step10_audit() {
+    local issues=0
+    local f
+    local current_boot
+    local old_boots=""
+
+    current_boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+
+    # Historical login records
+    for f in /var/log/wtmp /var/log/btmp /var/log/lastlog /root/.bash_history; do
+        if [[ -s "$f" ]]; then
+            echo "Historical login data: $f"
+            ((issues+=1))
+        fi
+    done
+
+    # Only previous-boot journal entries require cleanup.
+    if [[ -d /var/log/journal ]] &&
+       command -v journalctl >/dev/null 2>&1; then
+
+        old_boots="$(journalctl \
+            --directory=/var/log/journal \
+            --list-boots --no-pager 2>/dev/null |
+            awk 'NR > 1 && $1 != 0 {print $2}')"
+
+        if [[ -n "$old_boots" ]]; then
+            echo "Previous boot journal history detected"
+            ((issues+=1))
+        fi
+    fi
+
+    # Temporary directories
+    for f in /tmp /var/tmp; do
+        if [[ -d "$f" ]] &&
+           find "$f" -mindepth 1 -maxdepth 1 \
+               -print -quit 2>/dev/null | grep -q .; then
+            echo "Temporary files present: $f"
+            ((issues+=1))
+        fi
+    done
+
+    if (( issues > 0 )); then
+        set_step_result WARN \
+            "$issues historical log/history/temp locations require cleanup"
+    else
+        set_step_result PASS \
+            "No previous-boot journal history or historical login/temp data detected"
+    fi
+}
+
+step10_fix() {
+    local f
+
+    # Clear historical login records.
+    for f in /var/log/wtmp /var/log/btmp /var/log/lastlog /root/.bash_history; do
+        if [[ -f "$f" ]]; then
+            truncate -s 0 -- "$f" || {
+                set_step_result FAIL "Unable to clean $f"
+                return
+            }
+        fi
+    done
+
+    # Remove previous-boot journal entries while preserving
+    # current-boot logging.
+    if [[ -d /var/log/journal ]]; then
+        if ! command -v journalctl >/dev/null 2>&1; then
+            set_step_result FAIL "journalctl unavailable"
+            return
+        fi
+
+        journalctl --rotate >/dev/null 2>&1 || {
+            set_step_result FAIL "Unable to rotate journal"
+            return
+        }
+
+        journalctl --vacuum-time=1s >/dev/null 2>&1 || {
+            set_step_result FAIL "Unable to vacuum journal"
+            return
+        }
+    fi
+
+    # Clean temporary directories.
+    for f in /tmp /var/tmp; do
+        if [[ -d "$f" ]]; then
+            find "$f" -mindepth 1 -maxdepth 1 \
+                -exec rm -rf -- {} + || {
+                    set_step_result FAIL "Unable to clean $f"
+                    return
+                }
+        fi
+    done
+
+    set_step_result PASS \
+        "Historical records and temporary files cleaned"
+}
+
+step10_verify() {
+    step10_audit
+}

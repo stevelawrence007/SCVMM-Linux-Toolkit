@@ -1,0 +1,57 @@
+
+#!/usr/bin/env bash
+
+step07_audit() {
+    local issues=0
+    local iface mac
+
+    # Check legacy persistent NIC rules
+    if [[ -e /etc/udev/rules.d/70-persistent-net.rules ]]; then
+        set_step_result WARN "Legacy persistent NIC rules found; cleanup required"
+        return
+    fi
+
+    # Verify network interfaces and MAC addresses
+    while IFS= read -r iface; do
+        [[ -n "$iface" && "$iface" != "lo" ]] || continue
+
+        mac=$(cat "/sys/class/net/$iface/address" 2>/dev/null)
+
+        if [[ -z "$mac" || ! "$mac" =~ ^([[:xdigit:]]{2}:){5}[[:xdigit:]]{2}$ ]]; then
+            issues=$((issues + 1))
+        fi
+    done < <(ip -o link show | awk -F': ' '{print $2}')
+
+    if (( issues > 0 )); then
+        set_step_result WARN "$issues network interfaces have missing or invalid MAC addresses"
+        return
+    fi
+
+    # Check for hardcoded MAC matching in Netplan
+    if grep -RniE '^[[:space:]]*macaddress:' /etc/netplan/ 2>/dev/null; then
+        set_step_result WARN "Hardcoded MAC address found in Netplan; review before cloning"
+        return
+    fi
+
+    # DHCP is permitted on the template.
+    set_step_result PASS "Network identity clean; DHCP permitted; SCVMM/Hyper-V manages clone MAC addresses"
+}
+
+step07_fix() {
+    if [[ $EUID -ne 0 ]]; then
+        set_step_result FAIL "Root privileges required"
+        return
+    fi
+
+    # Remove obsolete persistent NIC rules only.
+    rm -f /etc/udev/rules.d/70-persistent-net.rules || {
+        set_step_result FAIL "Unable to remove legacy persistent NIC rules"
+        return
+    }
+
+    set_step_result PASS "Legacy persistent NIC rules removed; network configuration preserved"
+}
+
+step07_verify() {
+    step07_audit
+}

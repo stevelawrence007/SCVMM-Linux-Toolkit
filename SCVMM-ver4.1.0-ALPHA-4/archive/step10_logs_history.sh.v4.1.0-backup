@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+
+SCVMM_AGENT_LOG_DIR="/var/opt/microsoft/scvmmagent/log"
+
+step10_audit() {
+    local issues=0
+    local f
+    local old_boots=""
+
+    # Historical login records and root shell history.
+    for f in /var/log/wtmp /var/log/btmp /var/log/lastlog /root/.bash_history; do
+        if [[ -s "$f" ]]; then
+            echo "Historical data detected: $f"
+            ((issues+=1))
+        fi
+    done
+
+    # Previous-boot persistent journal history.
+    if [[ -d /var/log/journal ]]; then
+        if ! command -v journalctl >/dev/null 2>&1; then
+            echo "journalctl unavailable"
+            ((issues+=1))
+        elif ! journalctl --directory=/var/log/journal \
+                    --list-boots --no-pager >/dev/null 2>&1; then
+            echo "Unable to inspect persistent journal"
+            ((issues+=1))
+        else
+            old_boots="$(journalctl \
+                --directory=/var/log/journal \
+                --list-boots --no-pager 2>/dev/null |
+                awk '$1 ~ /^-/ {print $1}')"
+
+            if [[ -n "$old_boots" ]]; then
+                echo "Previous-boot journal history detected"
+                ((issues+=1))
+            fi
+        fi
+    fi
+
+    # Check disposable top-level temporary contents.
+    # Preserve active Ubuntu/systemd runtime resources.
+    if [[ -d /tmp ]]; then
+        if find /tmp -mindepth 1 -maxdepth 1 \
+            \( -name '.X11-unix' \
+            -o -name '.ICE-unix' \
+            -o -name '.XIM-unix' \
+            -o -name '.font-unix' \
+            -o -name '.X[0-9]*-lock' \
+            -o -name 'systemd-private-*' \
+            -o -name 'snap-private-tmp' \) -prune \
+            -o -print -quit | grep -q .; then
+            echo "Disposable temporary contents detected: /tmp"
+            ((issues+=1))
+        fi
+    fi
+
+    if [[ -d /var/tmp ]]; then
+        if find /var/tmp -mindepth 1 -maxdepth 1 \
+            -name 'systemd-private-*' -prune \
+            -o -print -quit | grep -q .; then
+            echo "Disposable temporary contents detected: /var/tmp"
+            ((issues+=1))
+        fi
+    fi
+
+    # SCVMM agent logs are optional.
+    if [[ -d "$SCVMM_AGENT_LOG_DIR" ]] &&
+       find "$SCVMM_AGENT_LOG_DIR" -mindepth 1 -maxdepth 1 \
+           \( -type f -o -type l \) -print -quit | grep -q .; then
+        echo "SCVMM agent logs detected"
+        ((issues+=1))
+    fi
+
+    if (( issues > 0 )); then
+        set_step_result WARN \
+            "$issues historical log/history/temp locations require cleanup"
+    else
+        set_step_result PASS \
+            "Historical records, previous-boot journals, disposable temporary files and agent logs clean"
+    fi
+}
+
+step10_fix() {
+    local f
+
+    if [[ $EUID -ne 0 ]]; then
+        set_step_result FAIL "Root privileges required"
+        return
+    fi
+
+    # Clear historical login records and root shell history.
+    for f in /var/log/wtmp /var/log/btmp /var/log/lastlog /root/.bash_history; do
+        if [[ -f "$f" ]]; then
+            truncate -s 0 -- "$f" || {
+                set_step_result FAIL "Unable to clean $f"
+                return
+            }
+        fi
+    done
+
+    # Rotate active journals and vacuum the persistent journal directory.
+    if [[ -d /var/log/journal ]]; then
+        command -v journalctl >/dev/null 2>&1 || {
+            set_step_result FAIL "journalctl unavailable"
+            return
+        }
+
+        journalctl --rotate >/dev/null 2>&1 || {
+            set_step_result FAIL "Unable to rotate journal"
+            return
+        }
+
+        journalctl --directory=/var/log/journal             --vacuum-time=1s >/dev/null 2>&1 || {
+            set_step_result FAIL "Unable to remove persistent journal history"
+            return
+        }
+    fi
+
+    # Remove disposable /tmp contents, preserving active runtime resources.
+    if [[ -d /tmp ]]; then
+        find /tmp -mindepth 1 -maxdepth 1 \
+            \( -name '.X11-unix' \
+            -o -name '.ICE-unix' \
+            -o -name '.XIM-unix' \
+            -o -name '.font-unix' \
+            -o -name '.X[0-9]*-lock' \
+            -o -name 'systemd-private-*' \
+            -o -name 'snap-private-tmp' \) -prune \
+            -o -exec rm -rf -- {} + || {
+                set_step_result FAIL "Unable to clean disposable /tmp contents"
+                return
+            }
+    fi
+
+    # Clean /var/tmp while preserving active systemd service directories.
+    if [[ -d /var/tmp ]]; then
+        find /var/tmp -mindepth 1 -maxdepth 1 \
+            -name 'systemd-private-*' -prune \
+            -o -exec rm -rf -- {} + || {
+                set_step_result FAIL "Unable to clean disposable /var/tmp contents"
+                return
+            }
+    fi
+
+    # Remove SCVMM agent log files when the directory exists.
+    if [[ -d "$SCVMM_AGENT_LOG_DIR" ]]; then
+        find "$SCVMM_AGENT_LOG_DIR" -mindepth 1 -maxdepth 1 \
+            \( -type f -o -type l \) -delete || {
+                set_step_result FAIL "Unable to clean SCVMM agent logs"
+                return
+            }
+    fi
+
+    set_step_result PASS \
+        "Historical login data, archived journals, disposable temporary files and SCVMM agent logs cleaned"
+}
+
+step10_verify() {
+    step10_audit
+}
