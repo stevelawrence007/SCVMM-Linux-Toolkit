@@ -1,0 +1,113 @@
+We are continuing development of my SCVMM Linux Template Preparation Manager, currently version SCVMM-ver4.3.0-ALPHA, with the next release intended to be 4.4.0-ALPHA.
+
+Project purpose
+I create an Ubuntu VM, hand it to other teams to install their applications and security updates, then receive it back. I run my SCVMM preparation application to clean machine-specific identity and prepare the VM for capture as an SCVMM template.
+
+The resulting template must support repeated deployments. Every newly deployed VM must generate its own machine identity, obtain network connectivity and start SSH correctly.
+
+Current progress
+Step 05 – Machine identity
+
+Modified and tested.
+Clears /etc/machine-id while preserving the file.
+Maintains /var/lib/dbus/machine-id as a symlink to /etc/machine-id.
+Audit and verification pass.
+Step 10 – Logs and history
+
+Reworked and tested.
+Cleans selected historical logs and login records.
+Uses journalctl --rotate and --vacuum-time=1s.
+Uses systemd-tmpfiles --clean.
+Preserves active logging.
+Audit and repair pass.
+Step 07 – Networking
+
+After reboot, VM received a link-local address instead of its previous IP.
+Manually assigning the static IP restored connectivity.
+SSH connectivity also initially failed.
+Step 07 needs further investigation to ensure DHCP works correctly on deployed VMs.
+Current problem – Step 04 SSH identity
+Current Step 04 implementation:
+
+step04_audit() { local key_count
+
+
+key_count=$(find /etc/ssh -maxdepth 1 -type f -name 'ssh_host_*' 2>/dev/null | wc -l)
+
+if (( key_count > 0 )); then
+    set_step_result WARN "$key_count SSH host-key files remain; template cleanup required"
+    return
+fi
+
+if [[ ! -x /usr/bin/ssh-keygen ]]; then
+    set_step_result FAIL "ssh-keygen missing"
+    return
+fi
+
+if [[ "$(systemctl is-enabled sshd-keygen.service 2>/dev/null)" != "enabled" ]]; then
+    set_step_result FAIL "Native SSH host-key generation service is not enabled"
+    return
+fi
+
+if [[ "$(systemctl is-enabled ssh.service 2>/dev/null)" != "enabled" ]]; then
+    set_step_result FAIL "SSH service is not enabled"
+    return
+fi
+
+set_step_result PASS "SSH host keys absent; Ubuntu native first-boot key generation enabled"
+}
+
+step04_fix() { if [[ $EUID -ne 0 ]]; then set_step_result FAIL "Root privileges required; run toolkit with sudo" return fi
+
+
+if [[ ! -x /usr/bin/ssh-keygen ]]; then
+    set_step_result FAIL "ssh-keygen missing; install openssh-server"
+    return
+fi
+
+rm -f /etc/ssh/ssh_host_*
+
+systemctl enable sshd-keygen.service ssh.service || {
+    set_step_result FAIL "Unable to enable SSH key generation or SSH service"
+    return
+}
+
+set_step_result PASS "Template SSH host keys removed; Ubuntu native regeneration enabled"
+}
+
+step04_verify() { step04_audit }
+
+What happened after reboot
+After Step 04 removed SSH host keys:
+
+SSH failed to start.
+sshd -t reported: no hostkeys available -- exiting.
+Running sudo ssh-keygen -A generated new host keys.
+SSH then complained: Missing privilege separation directory: /run/sshd.
+Running sudo mkdir -p /run/sshd and sudo chmod 755 /run/sshd fixed that issue.
+SSH restarted successfully.
+PuTTY connected after accepting the new host key.
+Ubuntu version: systemd 259 (259.9-0ubuntu0.1).
+
+SSH socket configuration shows socket activation:
+
+/usr/lib/systemd/system/ssh.socket
+Listens on port 22 for IPv4 and IPv6.
+Accept=no.
+RequiredBy=ssh.service.
+We have not yet successfully inspected the native sshd-keygen.service because sudo authentication was interrupted.
+
+Important requirements
+Do not remove the currently working SSH host keys again until the next controlled template test.
+Investigate Ubuntu's actual native SSH key-generation mechanism before implementing a replacement.
+Ensure missing SSH host keys are generated automatically on first boot of every deployed VM.
+Ensure /run/sshd exists before SSH starts, including after subsequent reboots.
+Preserve SSH configuration and security settings.
+Ensure each deployed VM receives unique SSH host keys.
+Do not generate new host keys during template preparation.
+Provide complete replacement files rather than piecemeal edits.
+Preserve the existing application architecture and step numbering.
+Test through multiple reboots before declaring the issue resolved.
+Please continue by investigating Step 04 and Ubuntu's native SSH startup/key-generation configuration. Do not make assumptions about service names or dependencies. We need a reliable, repeatable SCVMM template process.
+
+One final recommendation: Keep the current VM running with SSH working. Don't run another Step 04 repair until we've corrected the implementation and planned a controlled test.
